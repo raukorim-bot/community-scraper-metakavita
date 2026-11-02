@@ -990,7 +990,8 @@
     "warnings": [
       "Beta — the catalog and API are still being filled before the public launch.",
       "Read-only key: it can search and read, never ingest. The provisional 'metakavita' key is replaced at launch.",
-      "Volume index matches the library's edition (owned ISBN, then language / print / volume count / year). Without any hint it falls back to the site's primary edition."
+      "Volume index matches the library's edition (owned ISBN, then language / print / volume count / year). Without any hint it falls back to the site's primary edition.",
+      "A rejected key (HTTP 401) pauses the scraper for 5 min, and a key that does not start with oc_ is never sent: Scrin.is bills an unknown token to the caller's anonymous quota (15/min, 100/day), which turns a wrong key into HTTP 429."
     ],
     "requires_app": "1.7.0"
   }

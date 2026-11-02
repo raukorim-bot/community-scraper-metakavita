@@ -208,6 +208,13 @@ def test_fetch_by_isbn_goes_through_the_barcode_lookup(monkeypatch):
     assert not any(u.endswith("/series") for u in seen)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_denied_keys():
+    ScrinisScraper._denied_keys.clear()
+    yield
+    ScrinisScraper._denied_keys.clear()
+
+
 def test_fetch_without_a_key_does_nothing(monkeypatch):
     monkeypatch.setattr(scrinis, "load_config", lambda: {})
     s = ScrinisScraper()
@@ -420,3 +427,35 @@ def test_a_multi_edition_series_card_carries_no_isbn_of_a_random_edition():
     cand = ScrinisScraper()._build_candidate({**DETAIL, "editions": [_ed(), _ed("deluxe")]})
     assert "isbn" not in cand
     assert ScrinisScraper()._build_candidate({**DETAIL, "editions": [_ed()]})["isbn"] == "9782723422108"
+
+
+def test_a_key_that_is_not_a_scrinis_token_is_never_sent(monkeypatch):
+    """Le nom du compte collé à la place du jeton : Scrin.is le compterait sur le quota anonyme de l'adresse."""
+    monkeypatch.setattr(scrinis, "load_config", lambda: {"SCRINIS_API_KEY": "metakavita"})
+    s = ScrinisScraper()
+    monkeypatch.setattr(s, "_http_get", lambda *a, **k: pytest.fail("no request with a malformed key"))
+    assert s.fetch("Berserk") is None
+    assert s.fetch_volume_index("Berserk", series_id="1042") is None
+    assert s.fetch_covers("Berserk") == []
+
+
+def test_a_rejected_key_stops_the_requests_for_five_minutes(monkeypatch):
+    s = ScrinisScraper()
+    calls = []
+
+    def deny(session, url, **kw):
+        calls.append(url)
+        return _res({}, status=401)
+
+    monkeypatch.setattr(s, "_http_get", deny)
+    assert s.fetch("Berserk") is None
+    assert s.fetch("Autre") is None and s.fetch_volume_index("Autre", series_id="1") is None
+    assert len(calls) == 1  # la 2e et la 3e n'ont rien envoyé
+    # Une autre clé repart aussitôt ; la même, passé le délai.
+    monkeypatch.setattr(scrinis, "load_config", lambda: {"SCRINIS_API_KEY": "oc_read_new"})
+    s.fetch("Berserk")
+    assert len(calls) == 2
+    monkeypatch.setattr(scrinis.time, "time", lambda: 10**10)
+    monkeypatch.setattr(scrinis, "load_config", lambda: {"SCRINIS_API_KEY": "oc_read_test"})
+    s.fetch("Berserk")
+    assert len(calls) == 3

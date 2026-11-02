@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from curl_cffi import requests
@@ -165,13 +166,21 @@ class ScrinisScraper(BaseScraper):
     requires_proxy = False
     needs_api_key = True
     uses_unified_scoring = True
-    version = "0.2.0"
+    version = "0.2.1"
+
+    #: `{clé: instant de levée}` : une clé refusée n'est pas renvoyée avant 5 min. Scrin.is compte un
+    #: jeton inconnu sur le quota ANONYME de l'adresse (15/min, 100/jour) : sans ce frein, une clé fausse
+    #: transformait chaque recherche en 401, puis en 429 pour toute l'adresse.
+    _denied_keys: Dict[str, float] = {}
+    _DENIED_FOR_S = 300.0
 
     translations = {
         "fr": {
             "display_name": "Scrin.is (Bêta)",
             "err_missing_key": "❌ Clé API Scrin.is manquante. Configurez SCRINIS_API_KEY dans les paramètres.",
-            "err_auth": "🔑 [Scrin.is] Clé refusée (HTTP 401) — vérifiez SCRINIS_API_KEY dans les paramètres.",
+            "err_auth": "🔑 [Scrin.is] Clé refusée (HTTP 401) — vérifiez SCRINIS_API_KEY dans les paramètres. Scrin.is n'est plus interrogé pendant 5 min.",
+            "err_malformed_key": "🔑 [Scrin.is] SCRINIS_API_KEY n'est pas un jeton Scrin.is (il commence par oc_read_ ou oc_admin_) : aucune requête envoyée. Copiez le jeton affiché à la création de la clé, pas le nom du compte.",
+            "skip_denied": "⏸️ [Scrin.is] Clé refusée il y a moins de 5 min : requête ignorée (changez SCRINIS_API_KEY pour réessayer).",
             "direct_id": "🎯 [Scrin.is] Requête par identifiant : '{0}'",
             "search_isbn": "🔎 [Scrin.is] Recherche prioritaire via ISBN Kavita : '{0}'",
             "search_title": "🔍 [Scrin.is] Recherche pour '{0}'...",
@@ -184,7 +193,9 @@ class ScrinisScraper(BaseScraper):
         "en": {
             "display_name": "Scrin.is (Beta)",
             "err_missing_key": "❌ Scrin.is API key missing. Set SCRINIS_API_KEY in settings.",
-            "err_auth": "🔑 [Scrin.is] Key rejected (HTTP 401) — check SCRINIS_API_KEY in settings.",
+            "err_auth": "🔑 [Scrin.is] Key rejected (HTTP 401) — check SCRINIS_API_KEY in settings. Scrin.is will not be queried for 5 min.",
+            "err_malformed_key": "🔑 [Scrin.is] SCRINIS_API_KEY is not a Scrin.is token (it starts with oc_read_ or oc_admin_): no request sent. Copy the token shown when the key was created, not the account name.",
+            "skip_denied": "⏸️ [Scrin.is] Key rejected less than 5 min ago: request skipped (change SCRINIS_API_KEY to retry).",
             "direct_id": "🎯 [Scrin.is] Request by identifier: '{0}'",
             "search_isbn": "🔎 [Scrin.is] Priority search via Kavita ISBN: '{0}'",
             "search_title": "🔍 [Scrin.is] Searching for '{0}'...",
@@ -204,7 +215,36 @@ class ScrinisScraper(BaseScraper):
         match = _SERIES_URL_RE.search(url)
         return match.group(1) if match else None
 
+    # ------------------------------------------------------------------ key
+
+    def _api_key(self, quiet: bool = False) -> Optional[str]:
+        """La clé à envoyer, ou None (et le journal dit pourquoi) quand l'envoyer est inutile ou nocif."""
+        key = (load_config().get("SCRINIS_API_KEY") or "").strip()
+        if key.lower().startswith("bearer "):
+            key = key[7:].strip()
+        if not key:
+            if not quiet:
+                logging.error(self.t("err_missing_key"))
+            return None
+        # Les jetons Scrin.is sont `oc_<rôle>_…`. Autre chose (le nom du compte, une clé d'un autre
+        # service) serait refusé, et compté contre le quota anonyme de l'adresse.
+        if not key.startswith("oc_"):
+            if not quiet:
+                logging.error(self.t("err_malformed_key"))
+            return None
+        until = self._denied_keys.get(key, 0.0)
+        if until > time.time():
+            if not quiet:
+                logging.warning(self.t("skip_denied"))
+            return None
+        self._denied_keys.pop(key, None)
+        return key
+
     # ----------------------------------------------------------------- HTTP
+
+    @staticmethod
+    def _token_of(headers: Dict[str, str]) -> str:
+        return str(headers.get("Authorization", "")).removeprefix("Bearer ").strip()
 
     @staticmethod
     def _headers(api_key: str) -> Dict[str, str]:
@@ -225,6 +265,7 @@ class ScrinisScraper(BaseScraper):
         )
         if res.status_code == 401:
             note_provider_error(self.id, PROVIDER_ERROR_AUTH, "HTTP 401")
+            self._denied_keys[self._token_of(headers)] = time.time() + self._DENIED_FOR_S
             logging.error(self.t("err_auth"))
             return None
         # 404 : l'identifiant ou le code-barres n'existe pas, ce n'est pas une panne.
@@ -246,9 +287,8 @@ class ScrinisScraper(BaseScraper):
         is_id: bool = False,
         existing_metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        api_key = (load_config().get("SCRINIS_API_KEY") or "").strip()
+        api_key = self._api_key()
         if not api_key:
-            logging.error(self.t("err_missing_key"))
             return None
 
         headers = self._headers(api_key)
@@ -610,9 +650,8 @@ class ScrinisScraper(BaseScraper):
         Une requête pour la fiche, une pour l'édition retenue ; au plus trois de
         plus quand des groupes sont indiscernables et qu'un indice les départage.
         """
-        api_key = (load_config().get("SCRINIS_API_KEY") or "").strip()
+        api_key = self._api_key()
         if not api_key:
-            logging.error(self.t("err_missing_key"))
             return None
         headers = self._headers(api_key)
         session = requests.Session()
@@ -655,7 +694,7 @@ class ScrinisScraper(BaseScraper):
     # --------------------------------------------------------------- covers
 
     def fetch_covers(self, query: str, library_type: str = "Manga") -> List[Dict[str, str]]:
-        api_key = (load_config().get("SCRINIS_API_KEY") or "").strip()
+        api_key = self._api_key(quiet=True)
         if not api_key:
             return []
         covers: List[Dict[str, str]] = []

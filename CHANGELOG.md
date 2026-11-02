@@ -1,5 +1,14 @@
 # Changelog — community-scraper-metakavita
 
+## [Unreleased] Scrin.is 0.2.1
+
+* `SCRINIS` — a wrong key no longer ends in HTTP 429. Scrin.is bills an unknown
+  token to the caller's *anonymous* quota (15/min, 100/day, 300/month per
+  address), so a `SCRINIS_API_KEY` that was not a token (the account name had
+  been pasted) answered 401, then 429 for the whole address. A key that does not
+  start with `oc_` is now never sent, and a 401 pauses the scraper for 5 min
+  (a different key retries at once). The log says which of the two happened.
+
 ## [Unreleased] Scrin.is 0.2.0 (beta, Store — not core)
 
 * `SCRINIS` — new Store scraper (**not core**, `status: beta`) for
