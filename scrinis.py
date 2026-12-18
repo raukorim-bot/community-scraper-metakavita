@@ -1,15 +1,27 @@
 """Scrin.is — catalogue manga / BD / livres via l'API REST publique (bêta).
 
-Scrin.is expose `/api/v1` (OmniCodex). La lecture est ouverte, mais une clé
-`read` lève le plafond anonyme (15 req/min) : elle se saisit dans Config sous
-`SCRINIS_API_KEY`. Cette clé ne donne que la consultation, jamais l'ingestion.
+Scrin.is expose `/api/v1`. Ce scraper exige une clé (`needs_api_key`) : une clé
+gratuite se crée sur https://scrin.is depuis un compte à l'adresse e-mail
+vérifiée, puis se saisit dans Config sous `SCRINIS_API_KEY` (jeton `oc_read_…`).
+Elle ne donne que la consultation, jamais l'ingestion.
+
+Quotas d'une clé gratuite : 90 requêtes/min, 800 appels/jour, 3 000/mois. Une
+série coûte environ 3 à 5 appels (résolution, fiche, groupe d'édition) ; un
+cache en mémoire de 10 min évite de les refaire entre la fiche et l'index des
+tomes. Un HTTP 429 met le scraper en pause jusqu'à l'échéance de `Retry-After`
+(au plus tard le 1er du mois suivant pour le quota mensuel), sans dormir.
+
+Les jaquettes marquées adultes (`nsfw`), et toutes celles d'une série adulte,
+ne sont jamais proposées automatiquement.
 """
 from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from curl_cffi import requests
 
@@ -17,6 +29,7 @@ from config_manager import get_max_genres, get_max_tags, load_config
 from scrapers.base import BaseScraper
 from scrapers.utils import (
     PROVIDER_ERROR_AUTH,
+    PROVIDER_ERROR_QUOTA,
     attach_match_score,
     clean_title,
     get_match_accept_threshold,
@@ -29,7 +42,29 @@ _SITE = "https://scrin.is"
 _API = f"{_SITE}/api/v1"
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
-_SERIES_URL_RE = re.compile(r"scrin\.is/(?:[a-z]{2}(?:-[A-Za-z]{2})?/)?series/([0-9A-Za-z-]+)")
+# `https://scrin.is/fr/series/1042-berserk` : préfixe de langue optionnel, puis `{public_n}-{slug}`.
+_SERIES_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?scrin\.is/(?:[a-z]{2}(?:-[a-z]{2})?/)?series/([^/?#\s]+)",
+    re.IGNORECASE,
+)
+# L'API n'accepte que l'UUID ou le `public_n` nu : `1042-berserk` y répond 404.
+_PUBLIC_N_RE = re.compile(r"(\d+)(?:-\S*)?")
+_DIGITS_RE = re.compile(r"\d+")
+
+# Bandes d'âge de Scrin.is → vocabulaire MetaKavita (`AGE_RATING_MAP`). `nsfw` prime : x18.
+_AGE_BANDS = {
+    "18_plus": "mature",
+    "16_plus": "mature",
+    "14_plus": "suggestive",
+    "12_plus": "safe",
+    "10_plus": "safe",
+    "8_plus": "safe",
+    "all": "safe",
+    "all_ages": "safe",  # ancien nom de `all`
+}
+
+# Identifiants externes essayés avant la recherche par titre : clé MetaKavita → fournisseur `/source/…`.
+_EXTERNAL_IDS = (("anilist_id", "anilist"), ("mal_id", "mal"))
 
 _STATUS_MAP = {
     "releasing": "RELEASING",
@@ -50,6 +85,16 @@ _TYPE_FILTER = {
 }
 
 _FORMAT_MAP = {"manga": "manga", "comic": "comic", "book": "book", "ln": "book"}
+_KNOWN_TYPES = {t for csv in _TYPE_FILTER.values() for t in csv.split(",")}
+
+
+def _type_fits(media_type: Any, library_type: str) -> bool:
+    """Faux seulement quand Scrin.is range la fiche dans le type d'une AUTRE bibliothèque Kavita."""
+    kind = str(media_type or "").strip().lower()
+    allowed = _TYPE_FILTER.get(library_type)
+    if not kind or not allowed or kind not in _KNOWN_TYPES:
+        return True
+    return kind in allowed.split(",")
 
 _STORY_ROLES = {"author", "writer", "story", "original_creator"}
 _ART_ROLES = {"artist", "illustrator", "penciler", "inker", "colorist"}
@@ -57,6 +102,23 @@ _ART_ROLES = {"artist", "illustrator", "penciler", "inker", "colorist"}
 
 def _clean(value: Any) -> str:
     return str(value).strip() if isinstance(value, (str, int, float)) and str(value).strip() else ""
+
+
+def _cancelled(should_cancel: Optional[Callable[[], bool]]) -> bool:
+    """`should_cancel()` de MetaKavita ; un rappel qui lève ne doit pas faire tomber l'index."""
+    if not callable(should_cancel):
+        return False
+    try:
+        return bool(should_cancel())
+    except Exception:
+        return False
+
+
+def _close(session) -> None:
+    try:
+        session.close()
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------------ éditions
@@ -101,7 +163,10 @@ def library_hints(existing_metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]
                 isbns.append(digits)
     lang = ""
     for key in _LANG_KEYS:
-        lang = _clean(meta.get(key)).lower()[:2]
+        # « fr », « FR-fr », « fr_FR » → fr ; « French » ou « Español » ne sont pas des codes : ignorés
+        # (leurs deux premières lettres donneraient « es » par hasard, « ge » pour German).
+        code = _clean(meta.get(key)).lower().replace("_", "-").split("-", 1)[0]
+        lang = code if len(code) == 2 and code.isascii() and code.isalpha() else ""
         if lang:
             break
     count = None
@@ -160,13 +225,14 @@ class ScrinisScraper(BaseScraper):
     display_name = "Scrin.is (Bêta)"
     supported_types = {"Manga", "Comic", "Book"}
     scopes = {"series", "volume"}
-    rate_limit = 0.5
+    # 0,7 s entre deux requêtes ≈ 86/min, sous le plafond de 90/min d'une clé gratuite (0,5 s en donnait 120).
+    rate_limit = 0.7
     proxy_domains = ["scrin.is", "www.scrin.is"]
     has_direct_id_support = True
     requires_proxy = False
     needs_api_key = True
     uses_unified_scoring = True
-    version = "0.2.1"
+    version = "0.3.0"
 
     #: `{clé: instant de levée}` : une clé refusée n'est pas renvoyée avant 5 min. Scrin.is compte un
     #: jeton inconnu sur le quota ANONYME de l'adresse (15/min, 100/jour) : sans ce frein, une clé fausse
@@ -174,15 +240,36 @@ class ScrinisScraper(BaseScraper):
     _denied_keys: Dict[str, float] = {}
     _DENIED_FOR_S = 300.0
 
+    #: `{clé: instant de levée}` après un HTTP 429 : aucune requête avant l'échéance de `Retry-After`.
+    _paused: Dict[str, float] = {}
+    _PAUSE_DEFAULT_S = 60.0
+    #: Au-delà, la pause n'est plus celle du plafond par minute mais un quota du jour ou du mois.
+    _PAUSE_SHORT_MAX_S = 600.0
+    _PAUSE_DAILY_MAX_S = 26 * 3600.0
+
+    #: Réponses GET déjà lues (fiches série, recherches, ISBN, identifiants externes), par clé d'API :
+    #: `fetch` puis `fetch_volume_index` sur la même série ne refont ni recherche ni fiche.
+    _cache: Dict[tuple, Tuple[float, Any]] = {}
+    _cache_lock = threading.Lock()
+    _CACHE_TTL_S = 600.0
+    _CACHE_MAX = 128
+
     translations = {
         "fr": {
             "display_name": "Scrin.is (Bêta)",
-            "err_missing_key": "❌ Clé API Scrin.is manquante. Configurez SCRINIS_API_KEY dans les paramètres.",
+            "err_missing_key": "❌ Clé API Scrin.is manquante. Créez une clé gratuite sur scrin.is et saisissez-la dans SCRINIS_API_KEY (paramètres).",
             "err_auth": "🔑 [Scrin.is] Clé refusée (HTTP 401) — vérifiez SCRINIS_API_KEY dans les paramètres. Scrin.is n'est plus interrogé pendant 5 min.",
             "err_malformed_key": "🔑 [Scrin.is] SCRINIS_API_KEY n'est pas un jeton Scrin.is (il commence par oc_read_ ou oc_admin_) : aucune requête envoyée. Copiez le jeton affiché à la création de la clé, pas le nom du compte.",
             "skip_denied": "⏸️ [Scrin.is] Clé refusée il y a moins de 5 min : requête ignorée (changez SCRINIS_API_KEY pour réessayer).",
+            "pause_short": "⏳ [Scrin.is] Trop de requêtes (HTTP 429) : Scrin.is n'est plus interrogé pendant {0}.",
+            "pause_daily": "⏳ [Scrin.is] Quota du jour de la clé atteint (HTTP 429) : Scrin.is n'est plus interrogé avant {0}.",
+            "pause_monthly": "⏳ [Scrin.is] Quota du mois de la clé atteint (HTTP 429) : reprise le {0}.",
+            "skip_paused": "⏸️ [Scrin.is] En pause après un HTTP 429 : requête ignorée.",
             "direct_id": "🎯 [Scrin.is] Requête par identifiant : '{0}'",
+            "bad_ref": "⚠️ [Scrin.is] '{0}' n'est ni un numéro, ni un UUID, ni une adresse de série Scrin.is.",
             "search_isbn": "🔎 [Scrin.is] Recherche prioritaire via ISBN Kavita : '{0}'",
+            "search_external": "🎯 [Scrin.is] Recherche par identifiant {0} : '{1}'",
+            "wrong_type": "⚠️ [Scrin.is] Identifiant {0} '{1}' : fiche de type '{2}', écartée pour une bibliothèque {3}.",
             "search_title": "🔍 [Scrin.is] Recherche pour '{0}'...",
             "no_match": "⚠️ [Scrin.is] Aucun résultat pertinent pour '{0}' (Score max: {1}%)",
             "matched": "🎯 [Scrin.is] Match validé : '{0}' (Score: {1}%)",
@@ -192,12 +279,19 @@ class ScrinisScraper(BaseScraper):
         },
         "en": {
             "display_name": "Scrin.is (Beta)",
-            "err_missing_key": "❌ Scrin.is API key missing. Set SCRINIS_API_KEY in settings.",
+            "err_missing_key": "❌ Scrin.is API key missing. Create a free key on scrin.is and set SCRINIS_API_KEY in settings.",
             "err_auth": "🔑 [Scrin.is] Key rejected (HTTP 401) — check SCRINIS_API_KEY in settings. Scrin.is will not be queried for 5 min.",
             "err_malformed_key": "🔑 [Scrin.is] SCRINIS_API_KEY is not a Scrin.is token (it starts with oc_read_ or oc_admin_): no request sent. Copy the token shown when the key was created, not the account name.",
             "skip_denied": "⏸️ [Scrin.is] Key rejected less than 5 min ago: request skipped (change SCRINIS_API_KEY to retry).",
+            "pause_short": "⏳ [Scrin.is] Too many requests (HTTP 429): Scrin.is will not be queried for {0}.",
+            "pause_daily": "⏳ [Scrin.is] The key's daily quota is used up (HTTP 429): Scrin.is will not be queried before {0}.",
+            "pause_monthly": "⏳ [Scrin.is] The key's monthly quota is used up (HTTP 429): resuming on {0}.",
+            "skip_paused": "⏸️ [Scrin.is] Paused after an HTTP 429: request skipped.",
             "direct_id": "🎯 [Scrin.is] Request by identifier: '{0}'",
+            "bad_ref": "⚠️ [Scrin.is] '{0}' is neither a number, a UUID nor a Scrin.is series URL.",
             "search_isbn": "🔎 [Scrin.is] Priority search via Kavita ISBN: '{0}'",
+            "search_external": "🎯 [Scrin.is] Lookup by {0} id: '{1}'",
+            "wrong_type": "⚠️ [Scrin.is] {0} id '{1}': card of type '{2}', rejected for a {3} library.",
             "search_title": "🔍 [Scrin.is] Searching for '{0}'...",
             "no_match": "⚠️ [Scrin.is] No relevant result for '{0}' (Max score: {1}%)",
             "matched": "🎯 [Scrin.is] Match validated: '{0}' (Score: {1}%)",
@@ -209,11 +303,29 @@ class ScrinisScraper(BaseScraper):
 
     # ------------------------------------------------------------------ ids
 
+    @staticmethod
+    def _ref_from_token(token: str) -> Optional[str]:
+        """`1042`, `1042-berserk` → `1042` ; un UUID tel quel ; autre chose → None."""
+        token = (token or "").strip()
+        if _UUID_RE.match(token):
+            return token
+        match = _PUBLIC_N_RE.fullmatch(token)
+        return match.group(1) if match else None
+
     def extract_id_from_url(self, url: str) -> Optional[str]:
         if not url or not isinstance(url, str):
             return None
-        match = _SERIES_URL_RE.search(url)
-        return match.group(1) if match else None
+        match = _SERIES_URL_RE.match(url.strip())
+        return self._ref_from_token(match.group(1)) if match else None
+
+    def normalize_ref(self, value: Any) -> Optional[str]:
+        """L'identifiant que `/series/{id}` accepte, tiré d'une adresse, d'un numéro ou d'un UUID saisi."""
+        text = str(value or "").strip()
+        if not text:
+            return None
+        if _SERIES_URL_RE.match(text):
+            return self.extract_id_from_url(text)
+        return self._ref_from_token(text)
 
     # ------------------------------------------------------------------ key
 
@@ -238,7 +350,93 @@ class ScrinisScraper(BaseScraper):
                 logging.warning(self.t("skip_denied"))
             return None
         self._denied_keys.pop(key, None)
+        if self._is_paused(key):
+            # Le message a été donné une fois, au 429 ; l'appelant apprend seulement pourquoi rien ne vient.
+            note_provider_error(self.id, PROVIDER_ERROR_QUOTA, "paused after HTTP 429")
+            logging.debug(self.t("skip_paused"))
+            return None
         return key
+
+    # ---------------------------------------------------------------- pause
+
+    def _is_paused(self, key: str) -> bool:
+        until = self._paused.get(key, 0.0)
+        if until > time.time():
+            return True
+        self._paused.pop(key, None)
+        return False
+
+    @staticmethod
+    def _header(res, name: str) -> str:
+        """En-tête lu sans dépendre de la casse ; chaîne vide si absent ou illisible."""
+        try:
+            headers = res.headers or {}
+            value = headers.get(name)
+            if value is None:
+                lower = name.lower()
+                value = next((v for k, v in headers.items() if str(k).lower() == lower), None)
+        except Exception:
+            return ""
+        return str(value).strip() if isinstance(value, (str, int, float)) else ""
+
+    @classmethod
+    def _retry_after_s(cls, res) -> Optional[float]:
+        """Secondes à attendre selon `Retry-After` (secondes, ou date HTTP), None si inexploitable."""
+        raw = cls._header(res, "Retry-After")
+        if not raw:
+            return None
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                seconds = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (TypeError, ValueError, IndexError, OverflowError):
+                return None
+        return seconds if seconds > 0 else None
+
+    def _pause(self, key: str, res) -> None:
+        """Après un 429 : plus aucune requête avec cette clé avant l'échéance, et un seul message."""
+        now = time.time()
+        wait = self._retry_after_s(res) or self._PAUSE_DEFAULT_S
+        until = now + wait
+        already = self._paused.get(key, 0.0) > now
+        self._paused[key] = max(until, self._paused.get(key, 0.0))
+        note_provider_error(self.id, PROVIDER_ERROR_QUOTA, f"HTTP 429 Retry-After={int(wait)}")
+        if already:
+            return  # une autre requête en vol a déjà prévenu
+        monthly = self._header(res, "X-RateLimit-Monthly-Remaining") == "0" or wait > self._PAUSE_DAILY_MAX_S
+        if monthly:
+            logging.warning(self.t("pause_monthly").format(time.strftime("%Y-%m-%d", time.localtime(until))))
+        elif wait > self._PAUSE_SHORT_MAX_S:
+            logging.warning(self.t("pause_daily").format(time.strftime("%H:%M", time.localtime(until))))
+        else:
+            span = f"{int(wait + 0.5)} s" if wait < 120 else f"{int(wait / 60 + 0.5)} min"
+            logging.warning(self.t("pause_short").format(span))
+
+    # ---------------------------------------------------------------- cache
+
+    @classmethod
+    def _cache_get(cls, key: tuple) -> Tuple[bool, Any]:
+        with cls._cache_lock:
+            hit = cls._cache.get(key)
+            if not hit:
+                return False, None
+            if hit[0] <= time.time():
+                cls._cache.pop(key, None)
+                return False, None
+            return True, hit[1]
+
+    @classmethod
+    def _cache_put(cls, key: tuple, value: Any) -> None:
+        with cls._cache_lock:
+            cls._cache.pop(key, None)
+            cls._cache[key] = (time.time() + cls._CACHE_TTL_S, value)
+            while len(cls._cache) > cls._CACHE_MAX:
+                cls._cache.pop(next(iter(cls._cache)))
+
+    @staticmethod
+    def _cache_key(token: str, path: str, params: Optional[dict]) -> tuple:
+        return (token, path, tuple(sorted((str(k), str(v)) for k, v in (params or {}).items())))
 
     # ----------------------------------------------------------------- HTTP
 
@@ -246,37 +444,118 @@ class ScrinisScraper(BaseScraper):
     def _token_of(headers: Dict[str, str]) -> str:
         return str(headers.get("Authorization", "")).removeprefix("Bearer ").strip()
 
-    @staticmethod
-    def _headers(api_key: str) -> Dict[str, str]:
+    @classmethod
+    def _headers(cls, api_key: str) -> Dict[str, str]:
         key = api_key.strip()
         if key.lower().startswith("bearer "):
             key = key[7:].strip()
         return {
             "Authorization": f"Bearer {key}",
             "Accept": "application/json",
-            "User-Agent": "MetaKavita-Scrinis/0.1",
+            "User-Agent": f"MetaKavita-Scrinis/{cls.version}",
         }
 
     def _get_json(
-        self, session, headers: Dict[str, str], path: str, params: Optional[dict] = None
+        self,
+        session,
+        headers: Dict[str, str],
+        path: str,
+        params: Optional[dict] = None,
+        cancel: Optional[Callable[[], bool]] = None,
     ) -> Optional[Any]:
+        """GET JSON, servi par le cache quand il le peut. None : absent (404), refus, pause ou annulation."""
+        token = self._token_of(headers)
+        cache_key = self._cache_key(token, path, params)
+        cached, value = self._cache_get(cache_key)
+        if cached:
+            return value
+        if self._denied_keys.get(token, 0.0) > time.time() or self._is_paused(token):
+            return None
+        if cancel is not None and _cancelled(cancel):
+            return None
         res = self._http_get(
             session, f"{_API}{path}", params=params, headers=headers, timeout=20
         )
-        if res.status_code == 401:
+        status = getattr(res, "status_code", None)
+        if status == 401:
             note_provider_error(self.id, PROVIDER_ERROR_AUTH, "HTTP 401")
-            self._denied_keys[self._token_of(headers)] = time.time() + self._DENIED_FOR_S
+            self._denied_keys[token] = time.time() + self._DENIED_FOR_S
             logging.error(self.t("err_auth"))
             return None
-        # 404 : l'identifiant ou le code-barres n'existe pas, ce n'est pas une panne.
-        if res.status_code == 404:
+        if status == 429:
+            self._pause(token, res)
+            return None
+        # 404 : l'identifiant ou le code-barres n'existe pas, ce n'est pas une panne. Mémorisé aussi.
+        if status == 404:
+            self._cache_put(cache_key, None)
             return None
         if not response_is_ok(self, res, context=path):
             return None
         try:
-            return res.json()
+            body = res.json()
         except Exception:
             return None
+        self._cache_put(cache_key, body)
+        # Une fiche lue par son UUID sert aussi l'appel par numéro, et inversement.
+        if path.startswith("/series/") and not params and isinstance(body, dict):
+            for alias in (body.get("hub_id"), body.get("public_n")):
+                alias_path = f"/series/{alias}" if alias not in (None, "") else ""
+                if alias_path and alias_path != path:
+                    self._cache_put(self._cache_key(token, alias_path, None), body)
+        return body
+
+    # ------------------------------------------------------------ résolution
+
+    def _by_external_id(
+        self, session, headers, meta: Dict[str, Any], library_type: str, cancel=None
+    ) -> Optional[str]:
+        """`hub_id` d'une fiche trouvée par identifiant AniList puis MyAnimeList, du bon type."""
+        for meta_key, provider in _EXTERNAL_IDS:
+            value = _clean(meta.get(meta_key))
+            if not _DIGITS_RE.fullmatch(value):
+                continue
+            logging.info(self.t("search_external").format(provider, value))
+            hit = self._get_json(session, headers, f"/source/{provider}/{value}", cancel=cancel)
+            if not isinstance(hit, dict):
+                continue
+            hub = hit.get("series_id") if hit.get("type") == "volume" else hit.get("hub_id")
+            if not hub:
+                continue
+            if not _type_fits(hit.get("media_type"), library_type):
+                logging.info(
+                    self.t("wrong_type").format(provider, value, hit.get("media_type"), library_type)
+                )
+                continue
+            return str(hub)
+        return None
+
+    def _resolve(
+        self, session, headers, query: str, library_type: str, existing_metadata, cancel=None
+    ) -> Tuple[Optional[str], float, str]:
+        """`(hub_id, score, titre nettoyé)` : ISBN, puis identifiant externe (score 1.0), puis titre."""
+        meta = existing_metadata if isinstance(existing_metadata, dict) else {}
+        for isbn in library_hints(meta)["isbns"][:3]:
+            logging.info(self.t("search_isbn").format(isbn))
+            hit = self._get_json(session, headers, "/volumes/lookup", {"isbn": isbn}, cancel=cancel)
+            parent = hit.get("parent_series") if isinstance(hit, dict) else None
+            if isinstance(parent, dict) and parent.get("hub_id"):
+                return str(parent["hub_id"]), 1.0, ""
+        hub = self._by_external_id(session, headers, meta, library_type, cancel=cancel)
+        if hub:
+            return hub, 1.0, ""
+        clean = clean_title(query, library_type=library_type) or (query or "").strip()
+        if not clean:
+            return None, -1.0, clean
+        logging.info(self.t("search_title").format(clean))
+        best_id, best_score = None, -1.0
+        for item in self._search(session, headers, clean, library_type, cancel=cancel):
+            light = self._light_candidate(item)
+            if not light:
+                continue
+            score = score_candidate(light, clean, meta)
+            if score > best_score:
+                best_id, best_score = item["hub_id"], score
+        return (str(best_id) if best_id else None), best_score, clean
 
     # ---------------------------------------------------------------- fetch
 
@@ -296,61 +575,43 @@ class ScrinisScraper(BaseScraper):
 
         try:
             if is_id:
-                ref = self.extract_id_from_url(query) or str(query).strip()
+                ref = self.normalize_ref(query)
+                if not ref:
+                    logging.warning(self.t("bad_ref").format(query))
+                    return None
                 logging.info(self.t("direct_id").format(ref))
                 detail = self._get_json(session, headers, f"/series/{ref}")
-                if not isinstance(detail, dict):
-                    return None
-                return attach_match_score(self._build_candidate(detail), 1.0)
+                candidate = self._build_candidate(detail) if isinstance(detail, dict) else None
+                return attach_match_score(candidate, 1.0) if candidate else None
 
-            clean = clean_title(query, library_type=library_type)
-
-            isbn = re.sub(r"[^0-9Xx]", "", str((existing_metadata or {}).get("isbn") or ""))
-            if isbn:
-                logging.info(self.t("search_isbn").format(isbn))
-                hit = self._get_json(session, headers, "/volumes/lookup", {"isbn": isbn})
-                parent = (hit or {}).get("parent_series") if isinstance(hit, dict) else None
-                if isinstance(parent, dict) and parent.get("hub_id"):
-                    detail = self._get_json(session, headers, f"/series/{parent['hub_id']}")
-                    if isinstance(detail, dict):
-                        return attach_match_score(self._build_candidate(detail), 1.0)
-
-            logging.info(self.t("search_title").format(clean))
-            items = self._search(session, headers, clean, library_type)
-            best_item, best_score = None, -1.0
-            for item in items:
-                light = self._light_candidate(item)
-                if not light:
-                    continue
-                score = score_candidate(light, clean, existing_metadata)
-                if score > best_score:
-                    best_item, best_score = item, score
-
-            if not best_item or best_score < get_match_accept_threshold():
-                logging.info(
-                    self.t("no_match").format(clean, int(max(best_score, 0) * 100))
-                )
+            hub, score, clean = self._resolve(
+                session, headers, query, library_type, existing_metadata
+            )
+            if not hub or score < get_match_accept_threshold():
+                logging.info(self.t("no_match").format(clean or query, int(max(score, 0) * 100)))
                 return None
 
-            detail = self._get_json(session, headers, f"/series/{best_item['hub_id']}")
+            detail = self._get_json(session, headers, f"/series/{hub}")
             candidate = self._build_candidate(detail) if isinstance(detail, dict) else None
             if not candidate:
                 return None
-            logging.info(self.t("matched").format(candidate["title"], int(best_score * 100)))
-            return attach_match_score(candidate, best_score)
+            logging.info(self.t("matched").format(candidate["title"], int(score * 100)))
+            return attach_match_score(candidate, score)
 
         except Exception as e:  # noqa: BLE001 — un scraper ne doit jamais faire tomber l'enrichissement
             logging.error(self.t("err").format(e))
             return None
+        finally:
+            _close(session)
 
     def _search(
-        self, session, headers: Dict[str, str], query: str, library_type: str, limit: int = 10
+        self, session, headers: Dict[str, str], query: str, library_type: str, limit: int = 10, cancel=None
     ) -> List[dict]:
         params: Dict[str, Any] = {"q": query, "limit": limit}
         type_filter = _TYPE_FILTER.get(library_type)
         if type_filter:
             params["type"] = type_filter
-        body = self._get_json(session, headers, "/series", params)
+        body = self._get_json(session, headers, "/series", params, cancel=cancel)
         items = body.get("items") if isinstance(body, dict) else None
         return [i for i in (items or []) if isinstance(i, dict) and i.get("hub_id")]
 
@@ -364,6 +625,31 @@ class ScrinisScraper(BaseScraper):
         if url.startswith("/"):
             return f"{_SITE}{url}"
         return url if url.startswith("https://scrin.is/") else None
+
+    @staticmethod
+    def _is_adult(data: Any) -> bool:
+        age = data.get("age_rating") if isinstance(data, dict) else None
+        return isinstance(age, dict) and age.get("nsfw") is True
+
+    @staticmethod
+    def _age_rating(data: dict) -> Optional[str]:
+        """`nsfw` → x18 ; sinon la bande d'âge (`_AGE_BANDS`) ; bande inconnue ou absente → None."""
+        age = data.get("age_rating")
+        if not isinstance(age, dict):
+            return None
+        if age.get("nsfw") is True:
+            return "x18"
+        return _AGE_BANDS.get(_clean(age.get("band")).lower())
+
+    @classmethod
+    def _safe_cover(cls, covers: Any) -> Optional[str]:
+        """Première jaquette servie par Scrin.is qui n'est pas marquée adulte."""
+        for cover in covers or []:
+            if isinstance(cover, dict) and cover.get("nsfw") is not True:
+                url = cls._cover_url(cover.get("cdn_url") or cover.get("url"))
+                if url:
+                    return url
+        return None
 
     def _light_candidate(self, item: dict) -> Optional[dict]:
         """Candidat minimal bâti sur un élément de liste, juste assez pour le scorer."""
@@ -429,12 +715,8 @@ class ScrinisScraper(BaseScraper):
                 summary = _clean(pick.get("text"))
                 break
 
-        cover_url = None
-        for cover in data.get("covers") or []:
-            if isinstance(cover, dict):
-                cover_url = self._cover_url(cover.get("cdn_url") or cover.get("url"))
-                if cover_url:
-                    break
+        # Série adulte : aucune jaquette automatique, l'utilisateur choisit lui-même (`fetch_covers`).
+        cover_url = None if self._is_adult(data) else self._safe_cover(data.get("covers"))
 
         dates = data.get("dates") or {}
         year = dates.get("started_year")
@@ -469,11 +751,9 @@ class ScrinisScraper(BaseScraper):
             "scrinis_id": str(public_n) if public_n else None,
         }
 
-        age = data.get("age_rating") or {}
-        if age.get("nsfw") is True:
-            candidate["age_rating"] = "erotica"
-        elif _clean(age.get("band")) == "all_ages":
-            candidate["age_rating"] = "safe"
+        age_rating = self._age_rating(data)
+        if age_rating:
+            candidate["age_rating"] = age_rating
 
         # Plusieurs éditions : le premier tome listé peut être celui d'une intégrale
         # ou d'un ebook. Mieux vaut aucun ISBN qu'un ISBN d'une autre édition.
@@ -502,18 +782,14 @@ class ScrinisScraper(BaseScraper):
             return None
         return str(int(value)) if value == int(value) else str(value)
 
-    def _volume_payload(self, vol: dict, series_ref: str) -> Dict[str, str]:
+    def _volume_payload(self, vol: dict, series_ref: str, adult: bool = False) -> Dict[str, str]:
         summary = ""
         for pick in [vol.get("summary")] + list(vol.get("summaries") or []):
             if isinstance(pick, dict) and _clean(pick.get("text")):
                 summary = _clean(pick.get("text"))
                 break
-        cover = ""
-        for c in vol.get("covers") or []:
-            if isinstance(c, dict):
-                cover = self._cover_url(c.get("cdn_url") or c.get("url")) or ""
-                if cover:
-                    break
+        # Série adulte : aucune jaquette de tome non plus (revue humaine côté utilisateur).
+        cover = "" if adult else (self._safe_cover(vol.get("covers")) or "")
         isbn = _isbn_digits(vol.get("isbn_13"))
         payload = {
             "provider_ref": f"{_SITE}/volumes/{vol['public_n']}" if vol.get("public_n") else series_ref,
@@ -526,32 +802,31 @@ class ScrinisScraper(BaseScraper):
         return {k: v for k, v in payload.items() if v}
 
     def _resolve_series_id(
-        self, session, headers, query, library_type, series_id, existing_metadata
+        self, session, headers, query, library_type, series_id, existing_metadata, cancel=None
     ) -> Optional[str]:
         if series_id:
-            return self.extract_id_from_url(str(series_id)) or str(series_id).strip()
-        for isbn in library_hints(existing_metadata)["isbns"][:3]:
-            hit = self._get_json(session, headers, "/volumes/lookup", {"isbn": isbn})
-            parent = hit.get("parent_series") if isinstance(hit, dict) else None
-            if isinstance(parent, dict) and parent.get("hub_id"):
-                return str(parent["hub_id"])
-        clean = clean_title(query, library_type=library_type) or (query or "").strip()
-        best_id, best_score = None, -1.0
-        for item in self._search(session, headers, clean, library_type):
-            light = self._light_candidate(item)
-            if not light:
-                continue
-            score = score_candidate(light, clean, existing_metadata)
-            if score > best_score:
-                best_id, best_score = item["hub_id"], score
-        return str(best_id) if best_id and best_score >= get_match_accept_threshold() else None
+            ref = self.normalize_ref(series_id)
+            if not ref:
+                logging.warning(self.t("bad_ref").format(series_id))
+            return ref
+        hub, score, _ = self._resolve(
+            session, headers, query, library_type, existing_metadata, cancel=cancel
+        )
+        return hub if hub and score >= get_match_accept_threshold() else None
 
-    def _edition_detail(self, session, headers, ref: str, edition: dict, cache: dict) -> Optional[dict]:
+    def _edition_detail(
+        self, session, headers, ref: str, edition: dict, cache: dict, cancel=None
+    ) -> Optional[dict]:
         """Fiche série restreinte à un groupe d'édition (une requête, mémorisée)."""
         key = edition_key(edition)
         if key not in cache:
-            params = {k: edition[k] for k in ("edition", "medium") if edition.get(k)}
-            body = self._get_json(session, headers, f"/series/{ref}", params)
+            # `edition_lang` restreint aussi la langue : un groupe `standard`/`print` mêle sinon fr et en.
+            params = {
+                api: edition[k]
+                for api, k in (("edition", "edition"), ("medium", "medium"), ("edition_lang", "lang"))
+                if edition.get(k)
+            }
+            body = self._get_json(session, headers, f"/series/{ref}", params, cancel=cancel)
             cache[key] = body if isinstance(body, dict) else None
         return cache[key]
 
@@ -577,16 +852,25 @@ class ScrinisScraper(BaseScraper):
                 continue
         return min(years) if years else None
 
-    def _anchor_edition(self, session, headers, ref: str, editions: List[dict], hints) -> Optional[dict]:
+    def _anchor_edition(
+        self, session, headers, detail: dict, editions: List[dict], hints, cancel=None
+    ) -> Optional[dict]:
         """Le groupe d'un ISBN de la bibliothèque, quand Scrin.is connaît ce tome."""
+        # Comparé aux identifiants de la fiche chargée, pas au ref saisi (URL, UUID ou numéro).
+        own = {_clean(detail.get("hub_id")).lower(), _clean(detail.get("public_n")).lower()} - {""}
         for isbn in hints["isbns"][:3]:
-            hit = self._get_json(session, headers, "/volumes/lookup", {"isbn": isbn})
+            hit = self._get_json(session, headers, "/volumes/lookup", {"isbn": isbn}, cancel=cancel)
             volume = hit.get("volume") if isinstance(hit, dict) else None
             parent = hit.get("parent_series") if isinstance(hit, dict) else None
             if not isinstance(volume, dict):
                 continue
-            if isinstance(parent, dict) and ref not in (str(parent.get("hub_id")), str(parent.get("public_n"))):
-                continue  # ISBN d'une autre série : aucun indice sur celle-ci
+            theirs = (
+                {_clean(parent.get("hub_id")).lower(), _clean(parent.get("public_n")).lower()} - {""}
+                if isinstance(parent, dict)
+                else set()
+            )
+            if not own or not theirs or not (own & theirs):
+                continue  # ISBN d'une autre série (ou série inconnue) : aucun indice sur celle-ci
             want = tuple(_clean(volume.get(k)).lower() for k in ("edition", "medium", "lang"))
             for edition in editions:
                 if edition_key(edition) == want:
@@ -594,13 +878,13 @@ class ScrinisScraper(BaseScraper):
         return None
 
     def choose_edition(
-        self, session, headers, ref: str, detail: dict, hints: Dict[str, Any], cache: dict
+        self, session, headers, ref: str, detail: dict, hints: Dict[str, Any], cache: dict, cancel=None
     ) -> Optional[dict]:
         """Le groupe d'édition à indexer, ou None quand la série n'en a pas d'inventaire."""
         editions = [e for e in detail.get("editions") or [] if isinstance(e, dict)]
         if len(editions) <= 1:
             return editions[0] if editions else None
-        anchor = self._anchor_edition(session, headers, ref, editions, hints)
+        anchor = self._anchor_edition(session, headers, detail, editions, hints, cancel=cancel)
         if anchor:
             return anchor
         ranked = rank_editions(editions, hints)
@@ -611,7 +895,7 @@ class ScrinisScraper(BaseScraper):
             best, best_total = close[0][1], float("-inf")
             for prior, edition in close:
                 vols = self._group_volumes(
-                    self._edition_detail(session, headers, ref, edition, cache),
+                    self._edition_detail(session, headers, ref, edition, cache, cancel=cancel),
                     _clean(edition.get("lang")).lower(),
                 )
                 bonus = 0.0
@@ -644,41 +928,54 @@ class ScrinisScraper(BaseScraper):
         library_type: str = "Manga",
         series_id: Optional[str] = None,
         existing_metadata: Optional[Dict[str, Any]] = None,
+        wanted_numbers: Optional[Any] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
     ) -> Optional[Dict[str, Any]]:
         """`{numéro: payload}` pour l'édition que la bibliothèque possède (voir plus haut).
 
         Une requête pour la fiche, une pour l'édition retenue ; au plus trois de
         plus quand des groupes sont indiscernables et qu'un indice les départage.
+        `wanted_numbers` (numéros normalisés par MetaKavita) restreint l'index rendu ;
+        `should_cancel` est consulté avant chaque requête qui n'est pas en cache.
         """
         api_key = self._api_key()
         if not api_key:
             return None
         headers = self._headers(api_key)
         session = requests.Session()
+        cancel = should_cancel if callable(should_cancel) else None
         try:
             ref = self._resolve_series_id(
-                session, headers, query, library_type, series_id, existing_metadata
+                session, headers, query, library_type, series_id, existing_metadata, cancel=cancel
             )
             if not ref:
                 return None
-            detail = self._get_json(session, headers, f"/series/{ref}")
+            detail = self._get_json(session, headers, f"/series/{ref}", cancel=cancel)
             if not isinstance(detail, dict):
                 return None
+            adult = self._is_adult(detail)
             hints = library_hints(existing_metadata)
             cache: dict = {}
-            edition = self.choose_edition(session, headers, ref, detail, hints, cache)
+            edition = self.choose_edition(session, headers, ref, detail, hints, cache, cancel=cancel)
             lang = _clean((edition or {}).get("lang")).lower()
             if edition and len(detail.get("editions") or []) > 1:
-                detail = self._edition_detail(session, headers, ref, edition, cache) or detail
+                restricted = self._edition_detail(session, headers, ref, edition, cache, cancel=cancel)
+                if restricted is None and _cancelled(cancel):
+                    return None  # annulé avant le groupe : la fiche entière mêlerait toutes les éditions
+                detail = restricted or detail
             series_ref = f"{_SITE}/series/{detail.get('public_n') or ref}"
+            wanted = None
+            if wanted_numbers is not None:
+                wanted = {self._volume_number(n) for n in wanted_numbers} - {None}
             by_number: Dict[str, List[dict]] = {}
             for vol in self._group_volumes(detail, lang):
                 number = self._volume_number(vol.get("n"))
-                if number is not None:
-                    by_number.setdefault(number, []).append(vol)
+                if number is None or (wanted is not None and number not in wanted):
+                    continue
+                by_number.setdefault(number, []).append(vol)
             index: Dict[str, Any] = {}
             for number, candidates in by_number.items():
-                payload = self._volume_payload(self._pick_variant(candidates, hints), series_ref)
+                payload = self._volume_payload(self._pick_variant(candidates, hints), series_ref, adult)
                 if payload:
                     index[number] = payload
             return index or None
@@ -686,22 +983,22 @@ class ScrinisScraper(BaseScraper):
             logging.error(self.t("volume_index_err").format(e))
             return None
         finally:
-            try:
-                session.close()
-            except Exception:
-                pass
+            _close(session)
 
     # --------------------------------------------------------------- covers
 
     def fetch_covers(self, query: str, library_type: str = "Manga") -> List[Dict[str, str]]:
+        """Choix manuel des jaquettes : l'utilisateur voit ce qu'il prend, mais rien d'adulte d'office."""
         api_key = self._api_key(quiet=True)
         if not api_key:
             return []
         covers: List[Dict[str, str]] = []
+        session = requests.Session()
         try:
             clean = clean_title(query, library_type=library_type)
-            session = requests.Session()
             for item in self._search(session, self._headers(api_key), clean, library_type, limit=5):
+                if item.get("nsfw") is True or self._is_adult(item):
+                    continue
                 url = self._cover_url(item.get("cover_url"))
                 if url:
                     covers.append(
@@ -713,4 +1010,6 @@ class ScrinisScraper(BaseScraper):
                     )
         except Exception as e:  # noqa: BLE001
             logging.error(self.t("covers_err").format(e))
+        finally:
+            _close(session)
         return covers[:5]

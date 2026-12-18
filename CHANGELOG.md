@@ -1,5 +1,38 @@
 # Changelog — community-scraper-metakavita
 
+## [Unreleased] Scrin.is 0.3.0
+
+* `SCRINIS` — series URLs with a slug (`https://scrin.is/fr/series/1042-berserk`)
+  now resolve to `1042`: the API only accepts a bare `public_n` or a UUID, and
+  answered 404 to `1042-berserk`. Every typed ref is normalized the same way (a
+  ref that is none of these sends no request), and an owned ISBN anchors its
+  edition whatever the ref's format (compared with the loaded card's `hub_id` /
+  `public_n`).
+* Age rating follows the real Scrin.is bands: `nsfw` → `x18`; `18_plus` /
+  `16_plus` → `mature`; `14_plus` → `suggestive`; `all` (`all_ages`), `8_plus`,
+  `10_plus`, `12_plus` → `safe`; an unknown band sets nothing.
+* Adult covers are never offered automatically: a cover marked `nsfw` is
+  skipped, and an adult series gets no series or volume cover at all. Manual
+  cover search leaves out list items marked `nsfw`.
+* Exact match by AniList, then MyAnimeList id (`/source/{provider}/{id}`) after
+  the ISBN and before the title search, score 1.0, only when the card's type
+  fits the library (a light novel is not taken for a Manga library).
+* Fewer calls: a class-level in-memory cache (10 min, 128 entries, per API key)
+  serves series cards, searches, ISBN and id lookups, so `fetch` then
+  `fetch_volume_index` on the same series repeat neither search nor card. The
+  edition group is requested with `edition_lang`. `rate_limit` 0.5 s → 0.7 s
+  (≈ 86/min, under the 90/min ceiling of a free key).
+* HTTP 429: the scraper pauses until `Retry-After` (60 s when absent), sends
+  nothing meanwhile, logs once whether it is a short pause, the daily quota or
+  the monthly quota (with the resume date), and reports `PROVIDER_ERROR_QUOTA`.
+* `fetch_volume_index` accepts `wanted_numbers` (only those volumes are
+  returned) and `should_cancel` (checked before every uncached request).
+  Language hints are taken only from real two-letter codes (`fr`, `fr-FR`).
+* `User-Agent: MetaKavita-Scrinis/<version>`; sessions are closed in `fetch`
+  and `fetch_covers`. Store warnings updated: free key from a verified
+  account, quotas (800/day, 3,000/month, about 3 to 5 calls per series).
+  Requires MetaKavita ≥ 1.7.0.
+
 ## [Unreleased] Scrin.is 0.2.1
 
 * `SCRINIS` — a wrong key no longer ends in HTTP 429. Scrin.is bills an unknown

@@ -8,7 +8,7 @@
   "repo": "https://github.com/raukorim-bot/community-scraper-metakavita",
   "default_branch": "main",
   "raw_base": "https://raw.githubusercontent.com/raukorim-bot/community-scraper-metakavita/main",
-  "generated_at": "2026-11-02T21:56:42Z",
+  "generated_at": "2026-12-18T10:50:43Z",
   "quality_docs": "docs/QUALITY.md",
   "quality_audited_at": "2026-08-02",
   "install_notes": {
@@ -2773,7 +2773,7 @@
       "id": "SCRINIS",
       "file": "scrinis.py",
       "display_name": "Scrin.is (Bêta)",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "supported_types": [
         "Book",
         "Comic",
@@ -2794,7 +2794,7 @@
       "covers": true,
       "status": "beta",
       "is_core": false,
-      "rate_limit": 0.5,
+      "rate_limit": 0.7,
       "needs_api_key": true,
       "has_direct_id_support": true,
       "uses_unified_scoring": true,
@@ -2813,12 +2813,13 @@
         "en": "Scrin.is — manga / comics / books catalog via its REST API: series match and volume index matched to the owned edition (beta)."
       },
       "setup": {
-        "fr": "Clé API Scrin.is (lecture seule) → SCRINIS_API_KEY. Scraper du Magasin (pas core), en bêta.",
-        "en": "Scrin.is API key (read-only) → SCRINIS_API_KEY. Store scraper (not core), beta."
+        "fr": "Clé API gratuite à créer sur scrin.is (compte à l'adresse e-mail vérifiée), puis à saisir dans SCRINIS_API_KEY (jeton oc_read_…). Scraper du Magasin (pas core), en bêta.",
+        "en": "Free API key created on scrin.is (account with a verified e-mail address), then set as SCRINIS_API_KEY (oc_read_… token). Store scraper (not core), beta."
       },
       "warnings": [
-        "Beta — the catalog and API are still being filled before the public launch.",
-        "Read-only key: it can search and read, never ingest. The provisional 'metakavita' key is replaced at launch.",
+        "API key required: create a free key on scrin.is from an account with a verified e-mail address. It can search and read, never ingest.",
+        "Free key quotas: 90 requests/min, 800 calls/day, 3,000/month. One series costs about 3 to 5 calls (results are cached in memory for 10 min). An HTTP 429 pauses the scraper until Retry-After (up to the 1st of next month for the monthly quota) and says which quota ran out.",
+        "Adult covers (nsfw) are never offered automatically, and an adult series gets no automatic cover at all (series or volumes): pick one by hand if you want it.",
         "Volume index matches the library's edition (owned ISBN, then language / print / volume count / year). Without any hint it falls back to the site's primary edition.",
         "A rejected key (HTTP 401) pauses the scraper for 5 min, and a key that does not start with oc_ is never sent: Scrin.is bills an unknown token to the caller's anonymous quota (15/min, 100/day), which turns a wrong key into HTTP 429."
       ],
@@ -2828,8 +2829,8 @@
       "install": {
         "path": "scrinis.py",
         "url": "https://raw.githubusercontent.com/raukorim-bot/community-scraper-metakavita/main/scrinis.py",
-        "sha256": "7a093178d54816217868ed2cb2d67107c8f99a84f060030fe43ed6fd607d5b82",
-        "bytes": 31310,
+        "sha256": "ab6bc6c075fd745af89640469aa8bb5a2f45b6b5c841d8c698f0ec0965d6ce14",
+        "bytes": 45956,
         "target": "data/scrapers/scrinis.py"
       },
       "tags": [
